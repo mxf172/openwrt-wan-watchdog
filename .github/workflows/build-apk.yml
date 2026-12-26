@@ -20,7 +20,7 @@ on:
       - "v*"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -125,3 +125,24 @@ jobs:
           name: wan-watchdog-apk
           path: out/*.apk
           if-no-files-found: error
+
+      - name: 发布 Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/*.apk --clobber
+          else
+            NOTES=$(printf '%s\n' \
+              "WAN 外网守护 $TAG" \
+              "" \
+              "- 开机 \`start_delay\` 秒后首检，之后每 \`interval\` 秒（默认 4 小时）检测一次" \
+              "- 无外网自动重启；连续重启达上限（默认 5 次）仍无外网则关机" \
+              "- 任意一次检测恢复正常即清零重启计数，不再触发重启" \
+              "- WAN 接口自动探测并绑定物理端口，兼容 PPPoE / DSA" \
+              "- 安装：\`apk add --allow-untrusted wan-watchdog-*.apk luci-app-wan-watchdog-*.apk\`")
+            gh release create "$TAG" out/*.apk --title "wan-watchdog $TAG" --notes "$NOTES"
+          fi
