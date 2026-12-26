@@ -29,6 +29,15 @@ function readStatus() {
 	});
 }
 
+var REASONS = {
+	'ok': '正常',
+	'no-default-route': '无默认路由（WAN 未拨号/未联网）',
+	'wan-no-carrier': 'WAN 物理口无载波（网线/光猫未连接）',
+	'wan-link-down': 'WAN 接口未就绪（无地址或未 up）',
+	'ping-failed': 'Ping 全部探测目标失败',
+	'dns-failed': 'DNS 解析失败'
+};
+
 return view.extend({
 	load: function() {
 		return Promise.all([
@@ -49,19 +58,34 @@ return view.extend({
 		if (!el)
 			return;
 
-		var online = (st && st.result === 'online');
 		var known = !!st;
+		var online = known && st.result == 'online';
+		var waiting = known && st.result == 'waiting';
+		var off = known && st.result == 'disabled';
+		var running = known && st.enabled == 1 && !off;
 
-		el.state.textContent = !known ? _('未知') : (online ? _('正常') : _('无网络'));
-		el.state.className = !known ? 'label' : (online ? 'label success' : 'label danger');
+		if (el.master) {
+			el.master.checked = running;
+			el.masterLabel.textContent = running ? _('已开启') : _('已关闭');
+		}
 
-		el.reason.textContent = (st && st.reason && st.reason !== 'ok') ? st.reason : '-';
+		el.state.textContent = !known ? _('未知') :
+			online ? _('正常') :
+			waiting ? _('等待首次检测') :
+			off ? _('已关闭') : _('无网络');
+		el.state.className = 'label ' + (!known || off ? '' : (online ? 'success' : (waiting ? '' : 'danger')));
+
+		el.reason.textContent = (st && st.reason && st.reason != 'ok')
+			? (_(REASONS[st.reason] || st.reason) + ' (' + st.reason + ')')
+			: '-';
+		el.iface.textContent = (st && st.iface) ? st.iface : '-';
+		el.l3.textContent = (st && st.l3_device) ? st.l3_device : '-';
+		el.phys.textContent = (st && st.phys) ? st.phys : '-';
 		el.checked.textContent = fmtTs(st && st.last_check);
 		el.next.textContent = fmtTs(st && st.next_check);
 		el.count.textContent = known ? (st.reboot_count + ' / ' + st.max_reboots) : '-';
 		el.reboot.textContent = fmtTs(st && st.last_reboot);
 		el.probe.textContent = (st && st.last_probe) ? st.last_probe : '-';
-		el.iface.textContent = (st && st.iface) ? st.iface : '-';
 	},
 
 	refresh: function() {
@@ -70,58 +94,75 @@ return view.extend({
 		}.bind(this));
 	},
 
-	handleCheck: function() {
-		ui.showModal(_('正在检测'), [
-			E('p', { 'class': 'spinning' }, _('正在检测 WAN 外网连通性…'))
-		]);
-
-		return fs.exec('/usr/sbin/wan-watchdog', [ 'check' ]).then(function(res) {
-			ui.hideModal();
-			var out = (res.stdout || '').trim() || (res.stderr || '').trim() || _('无输出');
-			ui.addNotification(null, E('p', {}, out), res.code ? 'warning' : 'info');
+	exec: function(args, okMsg) {
+		return fs.exec('/usr/sbin/wan-watchdog', args).then(function(res) {
+			var out = (res.stdout || '').trim() || (res.stderr || '').trim() || okMsg || '';
+			ui.addNotification(null, E('p', {}, out.replace(/\n/g, ' / ')), res.code ? 'warning' : 'info');
 			return this.refresh();
 		}.bind(this)).catch(function(err) {
-			ui.hideModal();
 			ui.addNotification(null, E('p', {}, String(err)), 'error');
 		});
+	},
+
+	handleSwitch: function(ev) {
+		var on = ev.target.checked;
+		return this.exec([ 'switch', on ? 'on' : 'off' ],
+			on ? _('守护已开启') : _('守护已关闭'));
+	},
+
+	handleCheck: function() {
+		return this.exec([ 'check' ], _('检测完成'));
+	},
+
+	handleProbe: function() {
+		return this.exec([ 'probe' ], _('探测完成'));
 	},
 
 	handleReset: function() {
-		return fs.exec('/usr/sbin/wan-watchdog', [ 'reset' ]).then(function(res) {
-			ui.addNotification(null, E('p', {}, _('重启计数已清零')), 'info');
-			return this.refresh();
-		}.bind(this)).catch(function(err) {
-			ui.addNotification(null, E('p', {}, String(err)), 'error');
-		});
-	},
-
-	handleRestart: function() {
-		return fs.exec('/etc/init.d/wan-watchdog', [ 'restart' ]).then(function() {
-			ui.addNotification(null, E('p', {}, _('守护服务已重启，将在启动延时后开始检测')), 'info');
-			return this.refresh();
-		}.bind(this)).catch(function(err) {
-			ui.addNotification(null, E('p', {}, String(err)), 'error');
-		});
+		return this.exec([ 'reset' ], _('重启计数已清零'));
 	},
 
 	render: function(data) {
+		var st = data[1];
+
 		this.statusEl = {
 			state: E('span', { 'class': 'label' }, '-'),
 			reason: E('span', {}, '-'),
+			iface: E('span', {}, '-'),
+			l3: E('span', {}, '-'),
+			phys: E('span', {}, '-'),
 			checked: E('span', {}, '-'),
 			next: E('span', {}, '-'),
 			count: E('span', {}, '-'),
 			reboot: E('span', {}, '-'),
 			probe: E('span', {}, '-'),
-			iface: E('span', {}, '-')
+			master: null,
+			masterLabel: null
 		};
+
+		this.statusEl.master = E('input', {
+			'type': 'checkbox',
+			'class': 'cbi-input-checkbox',
+			'click': ui.createHandlerFn(this, 'handleSwitch')
+		});
+
+		this.statusEl.masterLabel = E('span', { 'style': 'margin-left:.6em' }, '-');
 
 		var statusSection = E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, _('运行状态')),
+			E('div', { 'class': 'cbi-value' }, [
+				E('label', { 'class': 'cbi-value-title' }, _('主开关')),
+				E('div', { 'class': 'cbi-value-field' }, [
+					this.statusEl.master,
+					this.statusEl.masterLabel
+				])
+			]),
 			E('table', { 'class': 'table' }, [
 				this.row(_('外网状态'), this.statusEl.state),
 				this.row(_('失败原因'), this.statusEl.reason),
-				this.row(_('WAN 接口'), this.statusEl.iface),
+				this.row(_('逻辑接口'), this.statusEl.iface),
+				this.row(_('L3 设备'), this.statusEl.l3),
+				this.row(_('物理端口'), this.statusEl.phys),
 				this.row(_('最近检测'), this.statusEl.checked),
 				this.row(_('下次检测'), this.statusEl.next),
 				this.row(_('连续重启'), this.statusEl.count),
@@ -137,31 +178,27 @@ return view.extend({
 			}, _('立即检测')),
 			' ',
 			E('button', {
-				'class': 'cbi-button cbi-button-reset',
-				'click': ui.createHandlerFn(this, 'handleReset')
-			}, _('清零重启计数')),
+				'class': 'cbi-button cbi-button-action',
+				'click': ui.createHandlerFn(this, 'handleProbe')
+			}, _('重新探测 WAN 接口')),
 			' ',
 			E('button', {
-				'class': 'cbi-button cbi-button-apply',
-				'click': ui.createHandlerFn(this, 'handleRestart')
-			}, _('重启守护服务'))
+				'class': 'cbi-button cbi-button-reset',
+				'click': ui.createHandlerFn(this, 'handleReset')
+			}, _('清零重启计数'))
 		]);
 
 		var m = new form.Map('wan-watchdog', _('WAN 网络守护'),
 			_('开机后等待“启动延时”再做第一次检测，之后按“检测周期”重复检测。' +
 			  '检测失败会重启系统，连续重启达到“最大连续重启次数”仍无外网则关机；' +
-			  '任意一次检测恢复正常则重启计数自动清零。'));
+			  '任意一次检测恢复正常则重启计数自动清零。WAN 接口选 auto 时自动探测默认路由并把物理端口绑定为检测对象。'));
 
 		var s = m.section(form.TypedSection, 'wan-watchdog');
 		s.anonymous = true;
 
-		var o = s.option(form.Flag, 'enabled', _('启用守护'));
-		o.default = '1';
-		o.rmempty = false;
-
-		o = s.option(form.Value, 'iface', _('WAN 接口'),
-			_('netifd 逻辑接口名，一般为 wan'));
-		o.default = 'wan';
+		var o = s.option(form.Value, 'iface', _('WAN 接口'),
+			_('auto = 自动探测（推荐）；也可填 netifd 逻辑接口名，如 wan'));
+		o.default = 'auto';
 		o.rmempty = false;
 
 		o = s.option(form.Value, 'start_delay', _('启动延时（秒）'),
@@ -204,7 +241,7 @@ return view.extend({
 			return this.refresh();
 		}.bind(this), 15);
 
-		this.update(data[1]);
+		this.update(st);
 
 		return m.render().then(function(formNode) {
 			return E([], [ statusSection, formNode, actions ]);

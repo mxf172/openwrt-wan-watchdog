@@ -1,4 +1,4 @@
-name: Build OpenWrt APK
+﻿name: Build OpenWrt APK
 
 on:
   workflow_dispatch:
@@ -8,9 +8,9 @@ on:
         required: false
         default: "snapshot"
       target:
-        description: "SDK 的 target/subtarget，例如 airoha/an7581、mediatek/filogic"
+        description: "SDK 的 target/subtarget，例如 qualcommax/ipq60xx、airoha/an7581"
         required: false
-        default: "airoha/an7581"
+        default: "qualcommax/ipq60xx"
       sdk_url:
         description: "可选：直接指定 SDK 下载地址（填写后忽略 version/target）"
         required: false

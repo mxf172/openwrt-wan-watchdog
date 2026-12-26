@@ -1,7 +1,8 @@
 config wan-watchdog 'main'
+	# 主开关：1 开启 / 0 关闭（界面顶部开关即时生效）
 	option enabled '1'
-	# WAN 逻辑接口名（netifd 名称，通常是 wan）
-	option iface 'wan'
+	# WAN 接口：auto = 从默认路由自动探测逻辑接口与物理口；也可填固定逻辑接口名（如 wan）
+	option iface 'auto'
 	# 开机后等待多少秒开始第一次检测
 	option start_delay '60'
 	# 检测周期（秒），14400 = 4 小时

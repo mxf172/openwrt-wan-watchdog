@@ -3,7 +3,8 @@
 # 功能：开机等待 start_delay 秒后检测 WAN 是否有 Internet，之后每 interval 秒检测一次；
 #       无网络 -> 重启系统；连续重启达到 max_reboots 次仍无网络 -> 关机；
 #       任意一次检测恢复正常 -> 重启计数清零（不再触发重启）。
-# 用法: wan-watchdog {run|check|reset|status}
+#       WAN 接口支持自动探测：从默认路由反查 netifd 逻辑接口与物理端口，并绑定使用。
+# 用法: wan-watchdog {run|check|probe|switch on|switch off|reset|status}
 
 STATE_DIR="/etc/wan-watchdog"
 STATE_FILE="$STATE_DIR/state"
@@ -39,11 +40,16 @@ get_list() {
 	printf '%s\n' "$v"
 }
 
+jget() {
+	# 从 ubus 的 JSON 里取第一个匹配字段（ubus 输出是带缩进的多行 JSON）
+	printf '%s' "$1" | sed -n "s/.*\"$2\":[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1
+}
+
 # ---------------- 配置与状态 ----------------
 
 load_config() {
 	enabled=$(num "$(get_opt enabled 1)" 1)
-	iface=$(get_opt iface wan)
+	iface=$(get_opt iface auto)
 	start_delay=$(num "$(get_opt start_delay 60)" 60)
 	interval=$(num "$(get_opt interval 14400)" 14400)
 	max_reboots=$(num "$(get_opt max_reboots 5)" 5)
@@ -78,14 +84,14 @@ load_state() {
 
 save_state() {
 	mkdir -p "$STATE_DIR"
-	cat > "$STATE_FILE.new" <<EOF
-reboot_count=$reboot_count
-last_result=$last_result
-last_reason=$last_reason
-last_check=$last_check
-last_reboot=$last_reboot
-last_probe=$last_probe
-EOF
+	{
+		printf 'reboot_count=%s\n' "$reboot_count"
+		printf 'last_result=%s\n' "$last_result"
+		printf 'last_reason=%s\n' "$last_reason"
+		printf 'last_check=%s\n' "$last_check"
+		printf 'last_reboot=%s\n' "$last_reboot"
+		printf 'last_probe=%s\n' "$last_probe"
+	} > "$STATE_FILE.new"
 	mv "$STATE_FILE.new" "$STATE_FILE"
 	sync
 }
@@ -94,21 +100,83 @@ EOF
 write_status() {
 	mkdir -p "${STATUS_FILE%/*}"
 	cat > "$STATUS_FILE.tmp" <<EOF
-{"enabled":${enabled:-0},"result":"${last_result:-unknown}","reason":"${last_reason:-}","last_check":${last_check:-0},"next_check":${next_check:-0},"reboot_count":${reboot_count:-0},"max_reboots":${max_reboots:-5},"iface":"${iface:-wan}","last_probe":"${last_probe:-}","last_reboot":${last_reboot:-0},"updated_at":$(date +%s)}
+{"enabled":${enabled:-0},"result":"${last_result:-unknown}","reason":"${last_reason:-}","iface":"${wan_iface:-}","l3_device":"${wan_dev:-}","phys":"${wan_phys:-}","last_check":${last_check:-0},"next_check":${next_check:-0},"reboot_count":${reboot_count:-0},"max_reboots":${max_reboots:-5},"last_probe":"${last_probe:-}","last_reboot":${last_reboot:-0},"updated_at":$(date +%s)}
 EOF
 	mv "$STATUS_FILE.tmp" "$STATUS_FILE"
 }
 
-# ---------------- 连通性检测 ----------------
+# ---------------- WAN 接口探测 ----------------
 
-# WAN 接口是否已经拿到地址
-wan_link_up() {
-	local js
-	js=$(ubus call "network.interface.$iface" status 2>/dev/null)
-	[ -n "$js" ] || return 1
-	printf '%s' "$js" | grep -qE '"up":[[:space:]]*true' || return 1
-	printf '%s' "$js" | grep -qE '"(ipv4-)?address"' || return 1
+# 探测并绑定 WAN：wan_iface=netifd 逻辑接口, wan_dev=L3 设备, wan_phys=物理端口
+detect_wan() {
+	local c js l3
+
+	wan_iface=""
+	wan_dev=""
+	wan_phys=""
+
+	if [ -n "$iface" ] && [ "$iface" != "auto" ]; then
+		wan_iface="$iface"
+		js=$(ubus call "network.interface.$iface" status 2>/dev/null)
+		wan_dev=$(jget "$js" l3_device)
+		[ -n "$wan_dev" ] || wan_dev=$(jget "$js" device)
+		wan_phys=$(jget "$js" device)
+	else
+		# 1) 默认路由所在设备（L3 设备）
+		wan_dev=$(ip -4 route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
+		[ -n "$wan_dev" ] || wan_dev=$(ip -6 route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
+
+		# 2) 用 L3 设备反查 netifd 逻辑接口
+		if [ -n "$wan_dev" ]; then
+			for c in $(uci -q show network 2>/dev/null | sed -n 's/^network\.\([^.]*\)=interface$/\1/p'); do
+				js=$(ubus call "network.interface.$c" status 2>/dev/null)
+				[ -n "$js" ] || continue
+				l3=$(jget "$js" l3_device)
+				if [ "$l3" = "$wan_dev" ]; then
+					wan_iface="$c"
+					wan_phys=$(jget "$js" device)
+					break
+				fi
+			done
+		fi
+	fi
+
+	# 3) 物理端口推断：pppoe-wan -> wan, wan.100 -> wan
+	if [ -z "$wan_phys" ] && [ -n "$wan_dev" ]; then
+		case "$wan_dev" in
+			pppoe-*) wan_phys="${wan_dev#pppoe-}" ;;
+			*.*) wan_phys="${wan_dev%%.*}" ;;
+			*) wan_phys="$wan_dev" ;;
+		esac
+	fi
+
+	# 物理端口必须真实存在
+	if [ -n "$wan_phys" ] && [ ! -e "/sys/class/net/$wan_phys" ]; then
+		wan_phys=""
+	fi
 	return 0
+}
+
+# L3 设备/netifd 接口是否已就绪
+wan_l3_up() {
+	local js
+
+	[ -n "$wan_dev" ] || return 1
+	[ -e "/sys/class/net/$wan_dev" ] || return 1
+	ip -4 addr show dev "$wan_dev" 2>/dev/null | grep -q 'inet ' || return 1
+
+	if [ -n "$wan_iface" ]; then
+		js=$(ubus call "network.interface.$wan_iface" status 2>/dev/null)
+		printf '%s' "$js" | grep -qE '"up":[[:space:]]*true' || return 1
+	fi
+	return 0
+}
+
+# 物理端口是否有载波（网线是否插好）
+wan_carrier_ok() {
+	[ -n "$wan_phys" ] || return 0
+	[ -r "/sys/class/net/$wan_phys/carrier" ] || return 0
+	[ "$(cat "/sys/class/net/$wan_phys/carrier" 2>/dev/null)" = "1" ]
 }
 
 # 任意一个探测地址可达即认为网络通
@@ -139,8 +207,17 @@ dns_check() {
 # 返回 0 表示外网正常；失败时把原因写入 last_reason
 check_online() {
 	last_probe=""
+	detect_wan
 
-	if ! wan_link_up; then
+	if [ -z "$wan_dev" ]; then
+		last_reason="no-default-route"
+		return 1
+	fi
+	if ! wan_carrier_ok; then
+		last_reason="wan-no-carrier"
+		return 1
+	fi
+	if ! wan_l3_up; then
 		last_reason="wan-link-down"
 		return 1
 	fi
@@ -183,7 +260,19 @@ run_check() {
 }
 
 run_service() {
+	local now
+
 	load_config
+	load_state
+
+	# 启动即写一次状态，避免界面上显示“未知”
+	now=$(date +%s)
+	last_result="waiting"
+	last_check=0
+	next_check=$((now + start_delay))
+	detect_wan
+	write_status
+
 	log "守护启动: 启动延时 ${start_delay}s, 检测周期 ${interval}s, 最大连续重启 ${max_reboots} 次"
 	sleep "$start_delay"
 
@@ -197,14 +286,15 @@ run_service() {
 		fi
 
 		if run_check; then
-			next_check=$(( $(date +%s) + interval ))
+			now=$(date +%s)
+			next_check=$((now + interval))
 			write_status
-			log "WAN 外网正常 (探测: $last_probe)，下次检测在 ${interval}s 后"
+			log "WAN 外网正常 (接口: ${wan_iface:-?}/${wan_phys:-?}, 探测: $last_probe)，下次检测在 ${interval}s 后"
 			sleep "$interval"
 			continue
 		fi
 
-		log "WAN 无外网 (原因: $last_reason)，已连续重启 $reboot_count/$max_reboots 次"
+		log "WAN 无外网 (原因: $last_reason, 接口: ${wan_iface:-?}/${wan_phys:-?})，已连续重启 $reboot_count/$max_reboots 次"
 
 		# 连续重启已达上限仍无网络 -> 关机
 		if [ "$reboot_count" -ge "$max_reboots" ]; then
@@ -232,6 +322,48 @@ run_service() {
 	done
 }
 
+# 打印探测结果，供界面“重新探测”使用
+run_probe() {
+	load_config
+	detect_wan
+	printf 'iface=%s\nl3_device=%s\nphys=%s\ncarrier=%s\n' \
+		"${wan_iface:-}" "${wan_dev:-}" "${wan_phys:-}" \
+		"$(cat "/sys/class/net/${wan_phys}/carrier" 2>/dev/null || echo unknown)"
+}
+
+# 主开关：开/关整个守护，立即生效
+run_switch() {
+	local want="$1"
+
+	case "$want" in
+		on)
+			uci -q set "$CONFIG.enabled=1"
+			uci -q commit wan-watchdog
+			/etc/init.d/wan-watchdog enable >/dev/null 2>&1
+			/etc/init.d/wan-watchdog restart >/dev/null 2>&1
+			echo "已开启"
+			;;
+		off)
+			uci -q set "$CONFIG.enabled=0"
+			uci -q commit wan-watchdog
+			/etc/init.d/wan-watchdog stop >/dev/null 2>&1
+			load_config
+			load_state
+			detect_wan
+			enabled=0
+			last_result="disabled"
+			last_reason=""
+			next_check=0
+			write_status
+			echo "已关闭"
+			;;
+		*)
+			echo "用法: $0 switch on|off" >&2
+			exit 1
+			;;
+	esac
+}
+
 case "$1" in
 	run)
 		run_service
@@ -243,6 +375,12 @@ case "$1" in
 			echo "OFFLINE ($last_reason)"
 			exit 1
 		fi
+		;;
+	probe)
+		run_probe
+		;;
+	switch)
+		run_switch "$2"
 		;;
 	reset)
 		load_config
@@ -262,7 +400,7 @@ case "$1" in
 		fi
 		;;
 	*)
-		echo "用法: $0 {run|check|reset|status}" >&2
+		echo "用法: $0 {run|check|probe|switch on|switch off|reset|status}" >&2
 		exit 1
 		;;
 esac

@@ -1,4 +1,4 @@
-#
+﻿#
 # WAN watchdog (daemon + LuCI app)
 #
 # 纯脚本包，无编译产物；OpenWrt 24.10/25.x 构建系统默认使用 apk 打包，
@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=wan-watchdog
-PKG_VERSION:=1.0.0
+PKG_VERSION:=1.1.0
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=wan-watchdog
