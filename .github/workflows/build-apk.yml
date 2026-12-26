@@ -1,0 +1,125 @@
+name: Build OpenWrt APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "OpenWrt 版本，例如 25.12.0；填 snapshot 使用快照 SDK"
+        required: false
+        default: "25.12.0"
+      target:
+        description: "SDK 的 target/subtarget，例如 mediatek/filogic、armsr/armv8"
+        required: false
+        default: "mediatek/filogic"
+      sdk_url:
+        description: "可选：直接指定 SDK 下载地址（填写后忽略 version/target）"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev \
+            python3-setuptools rsync swig unzip zlib1g-dev file wget xz-utils zstd
+
+      - name: 解析 SDK 下载地址
+        id: sdk
+        env:
+          VER: ${{ inputs.version }}
+          TGT: ${{ inputs.target }}
+          SDK_URL_IN: ${{ inputs.sdk_url }}
+        run: |
+          set -euo pipefail
+
+          VER="${VER:-25.12.0}"
+          TGT="${TGT:-mediatek/filogic}"
+
+          find_sdk() {
+            base="$1"
+            list=$(wget -qO- "$base/" || true)
+            printf '%s' "$list" \
+              | grep -oE 'openwrt-sdk-[^"<>]*Linux-x86_64\.tar\.(zst|xz)' \
+              | head -n 1
+          }
+
+          URL="${SDK_URL_IN:-}"
+          if [ -z "$URL" ]; then
+            if [ "$VER" = "snapshot" ]; then
+              BASE="https://downloads.openwrt.org/snapshots/targets/$TGT"
+            else
+              BASE="https://downloads.openwrt.org/releases/$VER/targets/$TGT"
+            fi
+            FILE=$(find_sdk "$BASE")
+            if [ -z "$FILE" ] && [ "$VER" != "snapshot" ]; then
+              echo "::warning::$BASE 下未找到 SDK，回退到 snapshot SDK"
+              BASE="https://downloads.openwrt.org/snapshots/targets/$TGT"
+              FILE=$(find_sdk "$BASE")
+            fi
+            if [ -z "$FILE" ]; then
+              echo "::error::未找到可用 SDK，请检查 version/target 或手动填写 sdk_url"
+              exit 1
+            fi
+            URL="$BASE/$FILE"
+          fi
+
+          echo "使用 SDK: $URL"
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+      - name: 下载并解压 SDK
+        env:
+          URL: ${{ steps.sdk.outputs.url }}
+        run: |
+          set -euo pipefail
+          mkdir -p sdk
+          case "$URL" in
+            *.zst)
+              wget -q -O sdk.tar.zst "$URL"
+              zstd -d -c sdk.tar.zst | tar -xf - -C sdk --strip-components=1
+              ;;
+            *)
+              wget -q -O sdk.tar.xz "$URL"
+              tar -xf sdk.tar.xz -C sdk --strip-components=1
+              ;;
+          esac
+          ls sdk | head -n 20
+
+      - name: 编译软件包
+        run: |
+          set -euo pipefail
+          cp -r "$GITHUB_WORKSPACE/luci-app-wan-watchdog" sdk/package/
+          cd sdk
+          ./scripts/feeds update -a || true
+          ./scripts/feeds install -a || true
+          make defconfig
+          make package/luci-app-wan-watchdog/compile V=s -j"$(nproc)"
+
+      - name: 收集产物
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          find sdk/bin/packages -type f -name '*.apk' -exec cp -v {} out/ \;
+          ls -l out
+          test -n "$(ls -A out)" || { echo "::error::未生成 apk 文件"; exit 1; }
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: wan-watchdog-apk
+          path: out/*.apk
+          if-no-files-found: error

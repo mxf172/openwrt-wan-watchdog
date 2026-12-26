@@ -1,0 +1,13 @@
+{
+	"admin/services/wan-watchdog": {
+		"title": "WAN 网络守护",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "wan-watchdog/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-wan-watchdog" ]
+		}
+	}
+}

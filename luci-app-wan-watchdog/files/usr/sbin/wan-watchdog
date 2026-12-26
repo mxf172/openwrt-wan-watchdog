@@ -1,0 +1,268 @@
+#!/bin/sh
+# WAN 外网守护
+# 功能：开机等待 start_delay 秒后检测 WAN 是否有 Internet，之后每 interval 秒检测一次；
+#       无网络 -> 重启系统；连续重启达到 max_reboots 次仍无网络 -> 关机；
+#       任意一次检测恢复正常 -> 重启计数清零（不再触发重启）。
+# 用法: wan-watchdog {run|check|reset|status}
+
+STATE_DIR="/etc/wan-watchdog"
+STATE_FILE="$STATE_DIR/state"
+STATUS_FILE="/var/run/wan-watchdog.status"
+CONFIG="wan-watchdog.main"
+TAG="wan-watchdog"
+
+# ---------------- 基础工具 ----------------
+
+log() {
+	logger -t "$TAG" -p daemon.notice -- "$*"
+}
+
+# 只接受非负整数，非法值回退为默认值
+num() {
+	case "$1" in
+		''|*[!0-9]*) printf '%s' "$2" ;;
+		*) printf '%s' "$1" ;;
+	esac
+}
+
+get_opt() {
+	local v
+	v=$(uci -q get "$CONFIG.$1")
+	[ -n "$v" ] || v="$2"
+	printf '%s' "$v"
+}
+
+get_list() {
+	local v
+	v=$(uci -q get "$CONFIG.$1")
+	[ -n "$v" ] || v="$2"
+	printf '%s\n' "$v"
+}
+
+# ---------------- 配置与状态 ----------------
+
+load_config() {
+	enabled=$(num "$(get_opt enabled 1)" 1)
+	iface=$(get_opt iface wan)
+	start_delay=$(num "$(get_opt start_delay 60)" 60)
+	interval=$(num "$(get_opt interval 14400)" 14400)
+	max_reboots=$(num "$(get_opt max_reboots 5)" 5)
+	ping_count=$(num "$(get_opt ping_count 3)" 3)
+	ping_timeout=$(num "$(get_opt ping_timeout 5)" 5)
+	reboot_delay=$(num "$(get_opt reboot_delay 10)" 10)
+	hosts=$(get_list hosts "223.5.5.5 1.1.1.1")
+	dns_probe=$(get_list dns_probe "")
+
+	[ "$start_delay" -ge 5 ] || start_delay=60
+	[ "$interval" -ge 60 ] || interval=14400
+	[ "$max_reboots" -ge 1 ] || max_reboots=5
+	[ "$ping_count" -ge 1 ] || ping_count=3
+	[ "$ping_timeout" -ge 1 ] || ping_timeout=5
+}
+
+load_state() {
+	reboot_count=0
+	last_result="unknown"
+	last_reason=""
+	last_check=0
+	last_reboot=0
+	last_probe=""
+	next_check=0
+
+	[ -f "$STATE_FILE" ] && . "$STATE_FILE"
+
+	reboot_count=$(num "$reboot_count" 0)
+	last_check=$(num "$last_check" 0)
+	last_reboot=$(num "$last_reboot" 0)
+}
+
+save_state() {
+	mkdir -p "$STATE_DIR"
+	cat > "$STATE_FILE.new" <<EOF
+reboot_count=$reboot_count
+last_result=$last_result
+last_reason=$last_reason
+last_check=$last_check
+last_reboot=$last_reboot
+last_probe=$last_probe
+EOF
+	mv "$STATE_FILE.new" "$STATE_FILE"
+	sync
+}
+
+# 写入给 LuCI 读取的状态文件
+write_status() {
+	mkdir -p "${STATUS_FILE%/*}"
+	cat > "$STATUS_FILE.tmp" <<EOF
+{"enabled":${enabled:-0},"result":"${last_result:-unknown}","reason":"${last_reason:-}","last_check":${last_check:-0},"next_check":${next_check:-0},"reboot_count":${reboot_count:-0},"max_reboots":${max_reboots:-5},"iface":"${iface:-wan}","last_probe":"${last_probe:-}","last_reboot":${last_reboot:-0},"updated_at":$(date +%s)}
+EOF
+	mv "$STATUS_FILE.tmp" "$STATUS_FILE"
+}
+
+# ---------------- 连通性检测 ----------------
+
+# WAN 接口是否已经拿到地址
+wan_link_up() {
+	local js
+	js=$(ubus call "network.interface.$iface" status 2>/dev/null)
+	[ -n "$js" ] || return 1
+	printf '%s' "$js" | grep -qE '"up":[[:space:]]*true' || return 1
+	printf '%s' "$js" | grep -qE '"(ipv4-)?address"' || return 1
+	return 0
+}
+
+# 任意一个探测地址可达即认为网络通
+ping_probe() {
+	local h
+	for h in $hosts; do
+		if ping -c "$ping_count" -W "$ping_timeout" "$h" >/dev/null 2>&1; then
+			last_probe="$h"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# DNS 解析检查（未配置或系统无 nslookup 则跳过）
+dns_check() {
+	local d
+	[ -n "$dns_probe" ] || return 0
+	command -v nslookup >/dev/null 2>&1 || return 0
+	for d in $dns_probe; do
+		if nslookup "$d" >/dev/null 2>&1; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+# 返回 0 表示外网正常；失败时把原因写入 last_reason
+check_online() {
+	last_probe=""
+
+	if ! wan_link_up; then
+		last_reason="wan-link-down"
+		return 1
+	fi
+	if ! ping_probe; then
+		last_reason="ping-failed"
+		return 1
+	fi
+	if ! dns_check; then
+		last_reason="dns-failed"
+		return 1
+	fi
+
+	last_reason="ok"
+	return 0
+}
+
+# ---------------- 子命令 ----------------
+
+# 单次检测，不触发重启/关机；正常返回 0，异常返回 1
+run_check() {
+	load_config
+	load_state
+	last_check=$(date +%s)
+
+	if check_online; then
+		if [ "$reboot_count" -ne 0 ]; then
+			log "外网已恢复，连续重启计数由 $reboot_count 清零"
+		fi
+		last_result="online"
+		reboot_count=0
+		save_state
+		write_status
+		return 0
+	fi
+
+	last_result="offline"
+	save_state
+	write_status
+	return 1
+}
+
+run_service() {
+	load_config
+	log "守护启动: 启动延时 ${start_delay}s, 检测周期 ${interval}s, 最大连续重启 ${max_reboots} 次"
+	sleep "$start_delay"
+
+	while :; do
+		load_config
+
+		if [ "$enabled" != "1" ]; then
+			log "守护已被禁用，暂停检测"
+			sleep 300
+			continue
+		fi
+
+		if run_check; then
+			next_check=$(( $(date +%s) + interval ))
+			write_status
+			log "WAN 外网正常 (探测: $last_probe)，下次检测在 ${interval}s 后"
+			sleep "$interval"
+			continue
+		fi
+
+		log "WAN 无外网 (原因: $last_reason)，已连续重启 $reboot_count/$max_reboots 次"
+
+		# 连续重启已达上限仍无网络 -> 关机
+		if [ "$reboot_count" -ge "$max_reboots" ]; then
+			next_check=0
+			write_status
+			log "已连续重启 ${reboot_count} 次仍无外网，执行关机"
+			sync
+			sleep 3
+			poweroff -f 2>/dev/null || halt -f 2>/dev/null || echo o > /proc/sysrq-trigger
+			sleep 300
+			continue
+		fi
+
+		# 重启计数 +1 后重启系统
+		reboot_count=$((reboot_count + 1))
+		last_reboot=$(date +%s)
+		save_state
+		next_check=0
+		write_status
+		log "准备重启系统 (第 ${reboot_count}/${max_reboots} 次)，${reboot_delay}s 后执行"
+		sync
+		sleep "$reboot_delay"
+		reboot 2>/dev/null || echo b > /proc/sysrq-trigger
+		sleep 300
+	done
+}
+
+case "$1" in
+	run)
+		run_service
+		;;
+	check)
+		if run_check; then
+			echo "ONLINE"
+		else
+			echo "OFFLINE ($last_reason)"
+			exit 1
+		fi
+		;;
+	reset)
+		load_config
+		load_state
+		reboot_count=0
+		last_result="unknown"
+		last_reason=""
+		save_state
+		write_status
+		echo "重启计数已清零"
+		;;
+	status)
+		if [ -f "$STATUS_FILE" ]; then
+			cat "$STATUS_FILE"
+		else
+			echo '{}'
+		fi
+		;;
+	*)
+		echo "用法: $0 {run|check|reset|status}" >&2
+		exit 1
+		;;
+esac

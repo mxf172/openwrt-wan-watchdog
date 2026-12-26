@@ -1,0 +1,24 @@
+{
+	"luci-app-wan-watchdog": {
+		"description": "Grant access to WAN watchdog configuration and status",
+		"read": {
+			"file": {
+				"/var/run/wan-watchdog.status": [ "read" ]
+			},
+			"uci": [ "wan-watchdog" ],
+			"ubus": {
+				"uci": [ "get", "configs", "changes" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/wan-watchdog": [ "exec" ],
+				"/etc/init.d/wan-watchdog": [ "exec" ]
+			},
+			"uci": [ "wan-watchdog" ],
+			"ubus": {
+				"uci": [ "set", "add", "delete", "rename", "commit", "apply", "confirm", "rollback", "changes" ]
+			}
+		}
+	}
+}

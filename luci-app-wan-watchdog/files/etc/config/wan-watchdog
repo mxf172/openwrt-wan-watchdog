@@ -1,0 +1,21 @@
+config wan-watchdog 'main'
+	option enabled '1'
+	# WAN 逻辑接口名（netifd 名称，通常是 wan）
+	option iface 'wan'
+	# 开机后等待多少秒开始第一次检测
+	option start_delay '60'
+	# 检测周期（秒），14400 = 4 小时
+	option interval '14400'
+	# 连续重启次数上限，达到后仍无外网则关机
+	option max_reboots '5'
+	# 单次 ping 探测参数
+	option ping_count '3'
+	option ping_timeout '5'
+	# 触发重启前的等待时间（秒）
+	option reboot_delay '10'
+	# ping 探测目标，任意一个可达即视为外网正常
+	list hosts '223.5.5.5'
+	list hosts '119.29.29.29'
+	list hosts '1.1.1.1'
+	# DNS 解析目标，解析成功才视为外网正常；留空则不做 DNS 检查
+	list dns_probe 'www.baidu.com'
