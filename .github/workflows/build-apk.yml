@@ -113,7 +113,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
-          find sdk/bin/packages -type f -name '*.apk' -exec cp -v {} out/ \;
+          find sdk/bin/packages -type f \
+            \( -name 'wan-watchdog-*.apk' -o -name 'luci-app-wan-watchdog-*.apk' \) \
+            -exec cp -v {} out/ \;
           ls -l out
           test -n "$(ls -A out)" || { echo "::error::未生成 apk 文件"; exit 1; }
 
