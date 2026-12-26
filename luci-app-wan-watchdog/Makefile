@@ -14,6 +14,10 @@ PKG_MAINTAINER:=wan-watchdog
 
 include $(INCLUDE_DIR)/package.mk
 
+# 纯脚本包，无源码需要编译
+define Build/Compile
+endef
+
 define Package/wan-watchdog
   SECTION:=net
   CATEGORY:=Network
