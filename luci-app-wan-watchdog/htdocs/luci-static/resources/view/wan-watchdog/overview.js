@@ -21,10 +21,14 @@ function fmtTs(ts) {
 		pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
 }
 
+var lastError = null;
+
 function readStatus() {
 	return fs.read(STATUS_FILE).then(function(raw) {
+		lastError = null;
 		return JSON.parse(raw);
-	}).catch(function() {
+	}).catch(function(err) {
+		lastError = String((err && err.message) || err || '');
 		return null;
 	});
 }
@@ -69,15 +73,17 @@ return view.extend({
 			el.masterLabel.textContent = running ? _('已开启') : _('已关闭');
 		}
 
-		el.state.textContent = !known ? _('未知') :
+		el.state.textContent = !known ? (lastError ? _('读取状态失败') : _('未知')) :
 			online ? _('正常') :
 			waiting ? _('等待首次检测') :
 			off ? _('已关闭') : _('无网络');
 		el.state.className = 'label ' + (!known || off ? '' : (online ? 'success' : (waiting ? '' : 'danger')));
 
-		el.reason.textContent = (st && st.reason && st.reason != 'ok')
-			? (_(REASONS[st.reason] || st.reason) + ' (' + st.reason + ')')
-			: '-';
+		el.reason.textContent = !known
+			? (lastError || '-')
+			: ((st.reason && st.reason != 'ok')
+				? (_(REASONS[st.reason] || st.reason) + ' (' + st.reason + ')')
+				: '-');
 		el.iface.textContent = (st && st.iface) ? st.iface : '-';
 		el.l3.textContent = (st && st.l3_device) ? st.l3_device : '-';
 		el.phys.textContent = (st && st.phys) ? st.phys : '-';

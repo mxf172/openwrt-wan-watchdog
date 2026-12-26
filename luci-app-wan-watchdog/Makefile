@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=wan-watchdog
-PKG_VERSION:=1.1.0
+PKG_VERSION:=1.1.1
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=wan-watchdog
@@ -57,6 +57,15 @@ endef
 
 define Package/luci-app-wan-watchdog/description
   Simple LuCI page for status and settings of the WAN watchdog.
+endef
+
+# rpcd 在装包前就已启动，需要重新加载才能让新 ACL 生效
+define Package/luci-app-wan-watchdog/postinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || {
+	/etc/init.d/rpcd reload >/dev/null 2>&1 || /etc/init.d/rpcd restart >/dev/null 2>&1
+}
+exit 0
 endef
 
 define Package/luci-app-wan-watchdog/install
