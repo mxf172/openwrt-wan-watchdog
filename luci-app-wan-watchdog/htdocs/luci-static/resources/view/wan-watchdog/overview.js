@@ -6,8 +6,6 @@
 'require ui';
 'require poll';
 
-var STATUS_FILE = '/var/run/wan-watchdog.status';
-
 function pad2(n) {
 	return (n < 10 ? '0' : '') + n;
 }
@@ -23,10 +21,16 @@ function fmtTs(ts) {
 
 var lastError = null;
 
+// 通过执行 wan-watchdog status 读取状态：
+// /var/run 是指向 /tmp 的符号链接，rpcd 的 file read 按真实路径校验 ACL 会一直“没有权限”，
+// 走 exec 可以绕开该限制（exec 权限已在本应用 ACL 中授权）。
 function readStatus() {
-	return fs.read(STATUS_FILE).then(function(raw) {
+	return fs.exec('/usr/sbin/wan-watchdog', [ 'status' ]).then(function(res) {
+		if (res.code != 0)
+			throw new Error((res.stderr || '').trim() || ('exit ' + res.code));
+		var st = JSON.parse(res.stdout || '{}');
 		lastError = null;
-		return JSON.parse(raw);
+		return (st && st.result) ? st : null;
 	}).catch(function(err) {
 		lastError = String((err && err.message) || err || '');
 		return null;
