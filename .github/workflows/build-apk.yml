@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "OpenWrt 版本，例如 25.12.0；填 snapshot 使用快照 SDK"
+        description: "OpenWrt 版本；airoha/an7581 目前只有 snapshot 有，默认填 snapshot"
         required: false
-        default: "25.12.0"
+        default: "snapshot"
       target:
-        description: "SDK 的 target/subtarget，例如 mediatek/filogic、armsr/armv8"
+        description: "SDK 的 target/subtarget，例如 airoha/an7581、mediatek/filogic"
         required: false
-        default: "mediatek/filogic"
+        default: "airoha/an7581"
       sdk_url:
         description: "可选：直接指定 SDK 下载地址（填写后忽略 version/target）"
         required: false
@@ -47,8 +47,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          VER="${VER:-25.12.0}"
-          TGT="${TGT:-mediatek/filogic}"
+          VER="${VER:-snapshot}"
+          TGT="${TGT:-airoha/an7581}"
 
           find_sdk() {
             base="$1"
